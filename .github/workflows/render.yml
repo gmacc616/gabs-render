@@ -64,6 +64,7 @@ jobs:
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
           sparse-checkout: ${{ inputs.project }}
+          filter: blob:none
           path: src
           lfs: true
       - uses: actions/setup-node@v7
@@ -157,7 +158,12 @@ jobs:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ inputs.ref }}
           ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
-          sparse-checkout: ${{ inputs.project }}
+          # Only the lockfile is needed here; media arrives inside the bundle.
+          sparse-checkout: |
+            ${{ inputs.project }}/package.json
+            ${{ inputs.project }}/package-lock.json
+          sparse-checkout-cone-mode: false
+          filter: blob:none
           path: src
           lfs: false
       - uses: actions/setup-node@v7
