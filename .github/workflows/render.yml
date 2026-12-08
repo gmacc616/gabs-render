@@ -1,0 +1,272 @@
+# Distributed Remotion render on GitHub Actions, adapted from coldframe
+# (https://github.com/Razee4315/coldframe, MIT, see LICENSE.coldframe).
+#
+# This repo is public so Actions minutes are free. It holds no project files:
+# - the Remotion project is checked out at run time from a private repo
+#   (deploy key in secret SOURCE_SSH_KEY)
+# - every artifact (bundle, chunks, final MP4) is AES-256 encrypted with
+#   secret RENDER_KEY before upload, so public artifacts are unreadable
+#
+# plan    bundles the project once and splits the frames into N ranges
+# chunk   renders one frame range per runner, in parallel (video + PCM audio)
+# stitch  joins the chunks without re-encoding video, checks the frame count,
+#         uploads the encrypted MP4
+
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      project:
+        description: Folder of the Remotion project inside the private repo (has package.json)
+        required: true
+      composition:
+        description: Composition id
+        required: true
+      chunks:
+        description: Parallel machines (1-20)
+        default: "8"
+      output-name:
+        description: Output file name (blank = <composition>-<run>.mp4)
+        default: ""
+      ref:
+        description: Branch or commit of the private repo
+        default: main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: render-${{ github.run_id }}
+
+env:
+  FORCE_COLOR: "0"
+  SOURCE_REPO: gmacc616/gabs-work
+  GL: swangle
+  NODE_VERSION: "22"
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      total: ${{ steps.plan.outputs.total }}
+      fps: ${{ steps.plan.outputs.fps }}
+      size: ${{ steps.plan.outputs.size }}
+      started: ${{ steps.clock.outputs.started }}
+    steps:
+      - id: clock
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
+          sparse-checkout: ${{ inputs.project }}
+          path: src
+          lfs: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install Chrome dependencies
+        run: &linuxdeps |
+          libs="libnss3 libdbus-1-3 libatk1.0-0t64 libatk-bridge2.0-0t64 libgbm1 libasound2t64
+            libxrandr2 libxkbcommon0 libxfixes3 libxcomposite1 libxdamage1 libcups2t64
+            libpango-1.0-0 libcairo2 fonts-noto-color-emoji"
+          if dpkg -s $libs > /dev/null 2>&1; then echo "Chrome libraries already installed"; exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $libs > /dev/null
+      - name: Install project
+        working-directory: src/${{ inputs.project }}
+        run: &install |
+          npm ci --no-audit --no-fund --loglevel=error
+          # Lockfiles made on Windows can miss the Linux optional binaries (npm/cli#4828).
+          fix() {
+            [ -f "node_modules/$1/package.json" ] || return 0
+            [ -d "node_modules/$2" ] && return 0
+            v=$(node -p "require('./node_modules/$1/package.json').version")
+            npm i --no-save --no-audit --no-fund --loglevel=error "$2@$v"
+          }
+          fix @rspack/binding @rspack/binding-linux-x64-gnu
+          fix @remotion/renderer @remotion/compositor-linux-x64-gnu
+      - name: Bundle
+        working-directory: src/${{ inputs.project }}
+        run: npx remotion bundle --out-dir=bundle --log=error
+      - name: Split frames
+        id: plan
+        working-directory: src/${{ inputs.project }}
+        env:
+          COMPOSITION: ${{ inputs.composition }}
+          CHUNKS: ${{ inputs.chunks }}
+        run: |
+          node - <<'EOF'
+          const path = require("path");
+          const fs = require("fs");
+          const req = require("module").createRequire(path.resolve("package.json"));
+          const { selectComposition } = req("@remotion/renderer");
+          (async () => {
+            const comp = await selectComposition({
+              serveUrl: path.resolve("bundle"),
+              id: process.env.COMPOSITION,
+              chromiumOptions: { gl: process.env.GL },
+              logLevel: "error",
+            });
+            const total = comp.durationInFrames;
+            const want = Math.max(1, Math.min(20, Number(process.env.CHUNKS) || 1));
+            const n = Math.max(1, Math.min(want, Math.floor(total / 60)));
+            const per = Math.ceil(total / n);
+            const include = [];
+            for (let i = 0, start = 0; start < total; i++, start += per) {
+              include.push({ index: String(i).padStart(2, "0"), start, end: Math.min(total, start + per) - 1 });
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, [
+              `matrix=${JSON.stringify({ include })}`,
+              `total=${total}`,
+              `fps=${comp.fps}`,
+              `size=${comp.width}x${comp.height}`,
+            ].join("\n") + "\n");
+            console.log(`${total} frames @ ${comp.fps} fps, ${comp.width}x${comp.height} -> ${include.length} chunks`);
+          })().catch((e) => { console.error(e.message); process.exit(1); });
+          EOF
+      - name: Encrypt bundle
+        working-directory: src/${{ inputs.project }}
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/enc"
+          tar -cf - bundle | openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:RENDER_KEY \
+            -out "$GITHUB_WORKSPACE/enc/bundle.tar.enc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle
+          path: enc/bundle.tar.enc
+          retention-days: 1
+          compression-level: 0
+
+  chunk:
+    name: Chunk ${{ matrix.index }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.SOURCE_SSH_KEY }}
+          sparse-checkout: ${{ inputs.project }}
+          path: src
+          lfs: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install Chrome dependencies
+        run: *linuxdeps
+      - name: Install project
+        working-directory: src/${{ inputs.project }}
+        run: *install
+      - uses: actions/download-artifact@v8
+        with:
+          name: bundle
+          path: enc
+      - name: Decrypt bundle
+        working-directory: src/${{ inputs.project }}
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:RENDER_KEY \
+            -in "$GITHUB_WORKSPACE/enc/bundle.tar.enc" | tar -xf -
+      - name: Render
+        working-directory: src/${{ inputs.project }}
+        env:
+          COMPOSITION: ${{ inputs.composition }}
+          RANGE: ${{ matrix.start }}-${{ matrix.end }}
+          INDEX: ${{ matrix.index }}
+        run: |
+          mkdir -p out
+          npx remotion render bundle "$COMPOSITION" "out/chunk-$INDEX.mkv" \
+            --codec=h264-mkv --audio-codec=pcm-16 --frames="$RANGE" \
+            --gl="$GL" --concurrency=100% --timeout=120000 --log=error
+      - name: Encrypt chunk
+        working-directory: src/${{ inputs.project }}
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+          INDEX: ${{ matrix.index }}
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/enc-out"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:RENDER_KEY \
+            -in "out/chunk-$INDEX.mkv" -out "$GITHUB_WORKSPACE/enc-out/chunk-$INDEX.mkv.enc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: part-${{ matrix.index }}
+          path: enc-out/*
+          retention-days: 1
+          compression-level: 0
+
+  stitch:
+    name: Stitch + deliver
+    needs: [plan, chunk]
+    runs-on: ubuntu-24.04
+    steps:
+      - id: name
+        env:
+          OUT: ${{ inputs.output-name }}
+          COMP: ${{ inputs.composition }}
+          RUN: ${{ github.run_number }}
+        run: |
+          file="${OUT:-$COMP-$RUN}"
+          file="$(printf '%s' "${file%.mp4}" | tr '/\\:*?"<>|' '_').mp4"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: Install ffmpeg (Remotion's build)
+        run: |
+          mkdir -p tools && cd tools && npm init -y > /dev/null
+          npm i --no-audit --no-fund --loglevel=error @remotion/renderer@4 @remotion/compositor-linux-x64-gnu@4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: part-*
+          path: parts
+          merge-multiple: true
+      - name: Decrypt, join chunks, mux audio, check frames
+        env:
+          RENDER_KEY: ${{ secrets.RENDER_KEY }}
+          FILE: ${{ steps.name.outputs.file }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+        run: |
+          set -euo pipefail
+          ffmpeg() { (cd tools && npx remotion ffmpeg "$@"); }
+          ffprobe() { (cd tools && npx remotion ffprobe "$@"); }
+          W="$GITHUB_WORKSPACE"; mkdir -p "$W/dec" "$W/final" "$W/enc-final"
+          for f in "$W"/parts/chunk-*.mkv.enc; do
+            b=$(basename "$f" .enc)
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:RENDER_KEY -in "$f" -out "$W/dec/$b"
+          done
+          for f in "$W"/dec/chunk-*.mkv; do echo "file '$f'"; done | sort > "$W/list.txt"
+          ffmpeg -hide_banner -loglevel error -y -f concat -safe 0 -i "$W/list.txt" -c copy "$W/joined.mkv"
+          ffmpeg -hide_banner -loglevel error -y -i "$W/joined.mkv" -map 0:v:0 -map "0:a:0?" \
+            -c:v copy -c:a aac -b:a 320k -movflags +faststart "$W/final/$FILE"
+          frames=$(ffprobe -v error -select_streams v:0 -count_packets -show_entries stream=nb_read_packets -of default=nw=1:nk=1 "$W/final/$FILE" | tr -dc 0-9)
+          echo "Frames in output: $frames (expected $TOTAL)"
+          if [ "$frames" != "$TOTAL" ]; then echo "::error::Frame count mismatch: $frames != $TOTAL"; exit 1; fi
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:RENDER_KEY \
+            -in "$W/final/$FILE" -out "$W/enc-final/$FILE.enc"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: video
+          path: enc-final/*
+          retention-days: 7
+          compression-level: 0
+      - name: Summary
+        env:
+          STARTED: ${{ needs.plan.outputs.started }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+          FPS: ${{ needs.plan.outputs.fps }}
+          SIZE: ${{ needs.plan.outputs.size }}
+        run: |
+          secs=$(( $(date +%s) - STARTED ))
+          echo "Rendered $TOTAL frames ($SIZE, $FPS fps) in $((secs/60)) min $((secs%60)) s. Artifact 'video' is encrypted." >> "$GITHUB_STEP_SUMMARY"
