@@ -226,7 +226,7 @@ jobs:
       - name: Install ffmpeg (Remotion's build)
         run: |
           mkdir -p tools && cd tools && npm init -y > /dev/null
-          npm i --no-audit --no-fund --loglevel=error @remotion/renderer@4 @remotion/compositor-linux-x64-gnu@4
+          npm i --no-audit --no-fund --loglevel=error @remotion/cli@4 @remotion/compositor-linux-x64-gnu@4
       - uses: actions/download-artifact@v8
         with:
           pattern: part-*
